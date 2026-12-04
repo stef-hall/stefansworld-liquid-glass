@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 
 export default defineConfig(({ command }) => ({
-  base: command === 'build' ? '/glass-effect-webgpu/' : '/',
+  base: command === 'build' ? '/stefansworld-liquid-glass/' : '/',
   build: {
     rollupOptions: { input: { main: 'index.html', navDemo: 'nav-demo.html' } }
   },
