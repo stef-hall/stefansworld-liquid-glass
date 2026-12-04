@@ -1085,23 +1085,30 @@ export class WebGPURenderer {
     const baseX = base.centerX * output.width
     const baseY = base.centerY * output.height
     const baseSize = base.getHalfDimensions(output.width, output.height, dpr)
-    const x = Math.max(0, Math.floor(baseX - baseSize.width) - padding)
-    const y = Math.max(0, Math.floor(baseY - baseSize.height) - padding)
-    const right = Math.min(output.width, Math.ceil(baseX + baseSize.width) + padding)
-    const bottom = Math.min(output.height, Math.ceil(baseY + baseSize.height) + padding)
-    const width = right - x
-    const height = bottom - y
-    if (width <= 0 || height <= 0) return
 
     const pillX = shape.centerX * output.width
     const pillY = shape.centerY * output.height
     const pillSize = shape.getHalfDimensions(output.width, output.height, dpr)
-    const shadow = Math.max(1, shape.shadowBlur)
-    const left = Math.max(x, Math.floor(pillX - pillSize.width - shadow + Math.min(0, shape.shadowOffsetX)))
-    const top = Math.max(y, Math.floor(pillY - pillSize.height - shadow + Math.min(0, shape.shadowOffsetY)))
-    const endX = Math.min(right, Math.ceil(pillX + pillSize.width + shadow + Math.max(0, shape.shadowOffsetX)))
-    const endY = Math.min(bottom, Math.ceil(pillY + pillSize.height + shadow + Math.max(0, shape.shadowOffsetY)))
+    const shadow = Math.max(1, shape.shadowBlur) + 2
+    const left = Math.max(0, Math.floor(pillX - pillSize.width - shadow + Math.min(0, shape.shadowOffsetX)))
+    const top = Math.max(0, Math.floor(pillY - pillSize.height - shadow + Math.min(0, shape.shadowOffsetY)))
+    const endX = Math.min(output.width, Math.ceil(pillX + pillSize.width + shadow + Math.max(0, shape.shadowOffsetX)))
+    const endY = Math.min(output.height, Math.ceil(pillY + pillSize.height + shadow + Math.max(0, shape.shadowOffsetY)))
     if (endX <= left || endY <= top) return
+
+    // Keep the normal navbar-sized crop and grow it in blocks when the pill stretches past it.
+    const block = Math.ceil(16 * dpr)
+    const grow = (extent: number) => Math.ceil(Math.max(0, extent) / block) * block
+    const baseLeft = Math.floor(baseX - baseSize.width) - padding
+    const baseTop = Math.floor(baseY - baseSize.height) - padding
+    const baseRight = Math.ceil(baseX + baseSize.width) + padding
+    const baseBottom = Math.ceil(baseY + baseSize.height) + padding
+    const x = Math.max(0, baseLeft - grow(baseLeft - left + 2))
+    const y = Math.max(0, baseTop - grow(baseTop - top + 2))
+    const right = Math.min(output.width, baseRight + grow(endX - baseRight + 2))
+    const bottom = Math.min(output.height, baseBottom + grow(endY - baseBottom + 2))
+    const width = right - x
+    const height = bottom - y
 
     let sample = overlay.sample
     if (!sample || sample.texture.width !== width || sample.texture.height !== height) {
