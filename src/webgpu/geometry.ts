@@ -2,8 +2,8 @@ import type { GlassParams, Point, RectSize, ShapeBounds } from './types'
 
 export function resizeCanvasToDisplaySize(canvas: HTMLCanvasElement): void {
   const dpr = window.devicePixelRatio || 1
-  const displayWidth = canvas.clientWidth * dpr
-  const displayHeight = canvas.clientHeight * dpr
+  const displayWidth = Math.max(1, Math.round(canvas.clientWidth * dpr))
+  const displayHeight = Math.max(1, Math.round(canvas.clientHeight * dpr))
 
   if (canvas.width !== displayWidth || canvas.height !== displayHeight) {
     canvas.width = displayWidth

@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/781efc76-c91e-4f8a-b9f6-da7a2773e194
 - **WebGPU shader pipeline**: The liquid glass surface is rendered in WGSL with refraction, blur, specular highlights, and shadowing controlled by a shared uniform buffer.
 - **Interactive deformation**: Press, drag, and release states drive spring-based liquid motion so the surface can squash, stretch, and settle naturally.
 - **Template backgrounds**: Article, banner, CSS animation, and video backgrounds are all routed through the same renderer so they can be sampled consistently by the glass shader.
-- **HTML-in-Canvas path**: Live DOM backgrounds are copied into a texture with `copyElementImageToTexture()` when supported, with `html2canvas` used as a fallback.
+- **HTML-in-Canvas path**: Live DOM backgrounds are uploaded as WebGPU textures on canvas paint events. Browsers without the native upload API use `html2canvas` for a static capture.
 - **Preset-driven UI**: Each control preset updates the same glass parameters, which keeps the preview, sliders, and displacement map in sync.
 
 ## Circle Preset Strategies
@@ -36,64 +36,13 @@ https://github.com/user-attachments/assets/522279bb-5a83-4dd1-95b4-32980417bbcf
 
 ## HTML-in-Canvas Integration
 
-This project supports the experimental [HTML-in-Canvas API](https://developer.chrome.com/blog/html-in-canvas-origin-trial) for rendering live DOM content with text selection support.
+Chrome and Edge 157+ support the native [HTML-in-Canvas WebGPU API](https://developer.chrome.com/docs/web-platform/html-in-canvas/webgpu) by default.
 
-### How It Works
+The renderer sets `content="drawable"` on the canvas and marks its background element as `drawable`. On each `paint` event, `GPUQueue.drawElementImageToTexture()` uploads the current DOM pixels for the glass shader. Geometry synchronization keeps hit-testing aligned with the rendered background.
 
-The HTML-in-Canvas API allows rendering HTML elements directly into WebGPU textures while preserving interactivity:
+Select **HTML-in-Canvas** in the Background menu to try the article. You can select text outside the lens and drag the lens over the article. **CSS Animation** demonstrates a background that updates as the DOM repaints.
 
-1. **`layoutsubtree` attribute**: Added to the canvas, this makes child elements laid out and hit-testable but invisible until drawn
-2. **`copyElementImageToTexture()`**: WebGPU method that copies an element's rendered content to a texture
-3. **`paint` event**: Fires when canvas children need to be redrawn
-
-### Text Selection with Glass Effect
-
-When HTML-in-Canvas is enabled:
-- The article content becomes a child of the canvas
-- Text remains selectable because the DOM element exists for hit-testing
-- The glass shader renders the distorted/refracted version using the texture
-- Outside the glass lens, content appears normally and is fully interactive
-
-### Enabling HTML-in-Canvas
-
-The API is currently experimental. To enable:
-
-1. Open **Chrome Canary** or **Brave 147+**
-2. Navigate to `chrome://flags/#canvas-draw-element`
-3. Enable the flag and restart the browser
-4. Select "Article" background in the app
-5. Console will log: `"HTML-in-Canvas API supported - text selection will work in article mode"`
-
-### Fallback Behavior
-
-When the API is not available, the app falls back to [html2canvas](https://html2canvas.hertzen.com/) for static capture. This works in all browsers but doesn't support text selection.
-
-### Key Implementation Files
-
-```
-src/webgpu/html-in-canvas.ts  # Feature detection and API helpers
-src/webgpu/renderer.ts        # Integration with WebGPU renderer
-```
-
-### Code Example
-
-```typescript
-// Detect support
-const support = detectHTMLInCanvasSupport()
-
-if (support.copyElementImageToTexture) {
-  // Enable layoutsubtree on canvas
-  enableLayoutSubtree(canvas)
-  
-  // Move element inside canvas
-  canvas.appendChild(articleElement)
-  
-  // Copy to texture in render loop
-  device.queue.copyElementImageToTexture(articleElement, {
-    texture: backgroundTexture
-  })
-}
-```
+Older Chromium builds with the experimental WebGPU API can use the legacy upload method. Other WebGPU-capable browsers use [html2canvas](https://html2canvas.hertzen.com/) for a static capture, which omits live updates and text selection.
 
 ## Getting Started
 
@@ -111,11 +60,12 @@ npm run build
 ## Browser Requirements
 
 - WebGPU support (Chrome 113+, Edge 113+, Firefox behind flag)
-- For HTML-in-Canvas: Chrome Canary with `canvas-draw-element` flag
+- For native HTML-in-Canvas: Chrome or Edge 157+
 
 ## References
 
-- [HTML-in-Canvas Origin Trial](https://developer.chrome.com/blog/html-in-canvas-origin-trial)
+- [HTML-in-Canvas in Chrome](https://developer.chrome.com/blog/html-in-canvas)
+- [HTML-in-Canvas in Edge](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/release-notes/157#html-in-canvas)
 - [WICG HTML-in-Canvas Spec](https://wicg.github.io/html-in-canvas/)
 - [WebGPU Fundamentals](https://webgpufundamentals.org/)
 - [Liquid Glass CSS/SVG inspiration](https://kube.io/blog/liquid-glass-css-svg/#magnifying-glass)

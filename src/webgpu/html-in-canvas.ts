@@ -1,74 +1,60 @@
-/**
- * HTML-in-Canvas API support
- * https://developer.chrome.com/blog/html-in-canvas-origin-trial
- *
- * This API allows rendering DOM elements directly to WebGPU textures
- * while maintaining interactivity and accessibility.
- */
-
-export interface HTMLInCanvasSupport {
-  supported: boolean
-  copyElementImageToTexture: boolean
+type DrawableCanvas = HTMLCanvasElement & {
+  requestPaint?: () => void
+  updateElementGeometry?: (element: HTMLElement, geometry: { canvasTransform: DOMMatrix }) => void
 }
 
-/**
- * Check if the HTML-in-Canvas API is supported
- */
-export function detectHTMLInCanvasSupport(): HTMLInCanvasSupport {
-  // Check if GPUQueue has copyElementImageToTexture
-  // This is the key API for WebGPU HTML-in-Canvas
-  const hasCopyElementImageToTexture = typeof GPUQueue !== 'undefined' &&
-    'copyElementImageToTexture' in GPUQueue.prototype
-
-  // Also check for the 2D canvas version as a secondary indicator
-  const hasDrawElementImage = typeof CanvasRenderingContext2D !== 'undefined' &&
-    'drawElementImage' in CanvasRenderingContext2D.prototype
-
-  const supported = hasCopyElementImageToTexture || hasDrawElementImage
-
-  return {
-    supported,
-    copyElementImageToTexture: hasCopyElementImageToTexture
-  }
+type ElementTextureQueue = GPUQueue & {
+  drawElementImageToTexture?: (
+    source: { source: HTMLElement },
+    destination: GPUImageCopyTextureTagged & { size: GPUExtent3D }
+  ) => void
+  copyElementImageToTexture?: (
+    source: HTMLElement,
+    width: number,
+    height: number,
+    destination: GPUImageCopyTextureTagged
+  ) => void
 }
 
-/**
- * Enable layoutsubtree on a canvas element
- */
-export function enableLayoutSubtree(canvas: HTMLCanvasElement): void {
-  canvas.setAttribute('layoutsubtree', '')
+export type HTMLInCanvasMode = 'drawable' | 'legacy'
+
+export function detectHTMLInCanvasMode(canvas: HTMLCanvasElement, queue: GPUQueue): HTMLInCanvasMode | null {
+  const elementQueue = queue as ElementTextureQueue
+  if ('content' in canvas && typeof elementQueue.drawElementImageToTexture === 'function') return 'drawable'
+  if ('layoutSubtree' in canvas && typeof elementQueue.copyElementImageToTexture === 'function') return 'legacy'
+  return null
 }
 
-/**
- * Copy an element's rendered content to a WebGPU texture
- */
-export async function copyElementToTexture(
-  device: GPUDevice,
-  element: HTMLElement,
-  texture: GPUTexture
-): Promise<void> {
-  const queue = device.queue as GPUQueue & {
-    copyElementImageToTexture?: (element: HTMLElement, dest: { texture: GPUTexture }) => void
-  }
-
-  if (queue.copyElementImageToTexture) {
-    queue.copyElementImageToTexture(element, { texture })
+export function attachDrawableElement(canvas: HTMLCanvasElement, element: HTMLElement, mode: HTMLInCanvasMode): void {
+  if (mode === 'drawable') {
+    canvas.setAttribute('content', 'drawable')
+    element.setAttribute('drawable', '')
   } else {
-    throw new Error('copyElementImageToTexture is not supported')
+    canvas.setAttribute('layoutsubtree', '')
+  }
+  canvas.appendChild(element)
+  requestCanvasPaint(canvas)
+}
+
+export function requestCanvasPaint(canvas: DrawableCanvas): void {
+  canvas.requestPaint?.()
+}
+
+export function uploadDrawableElement(
+  queue: GPUQueue,
+  element: HTMLElement,
+  texture: GPUTexture,
+  mode: HTMLInCanvasMode
+): void {
+  const elementQueue = queue as ElementTextureQueue
+  const { width, height } = texture
+  if (mode === 'drawable') {
+    elementQueue.drawElementImageToTexture!({ source: element }, { texture, size: { width, height } })
+  } else {
+    elementQueue.copyElementImageToTexture!(element, width, height, { texture })
   }
 }
 
-/**
- * Set up paint event handler for live updates
- */
-export function setupPaintHandler(
-  canvas: HTMLCanvasElement,
-  callback: () => void
-): () => void {
-  const handler = () => callback()
-
-  // The paint event fires when canvas children need to be redrawn
-  canvas.addEventListener('paint', handler)
-
-  return () => canvas.removeEventListener('paint', handler)
+export function alignDrawableElement(canvas: DrawableCanvas, element: HTMLElement): void {
+  canvas.updateElementGeometry?.(element, { canvasTransform: new DOMMatrix() })
 }

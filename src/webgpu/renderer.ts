@@ -4,10 +4,12 @@ import type { ShapeType } from './glass-instance-manager'
 import { createDefaultGlassParams } from './defaults'
 import { createBackgroundElement, isTemplateBackground, type BackgroundTemplateOptions } from '../templates'
 import {
-  detectHTMLInCanvasSupport,
-  enableLayoutSubtree,
-  setupPaintHandler,
-  type HTMLInCanvasSupport,
+  alignDrawableElement,
+  attachDrawableElement,
+  detectHTMLInCanvasMode,
+  requestCanvasPaint,
+  uploadDrawableElement,
+  type HTMLInCanvasMode,
 } from './html-in-canvas'
 import {
   clientPointToCanvasPoint,
@@ -54,10 +56,9 @@ export class WebGPURenderer {
   private _glassInstanceManager!: GlassInstanceManager
 
   // HTML-in-Canvas support for template backgrounds
-  private htmlInCanvasSupport: HTMLInCanvasSupport = { supported: false, copyElementImageToTexture: false }
+  private htmlInCanvasMode: HTMLInCanvasMode | null = null
   private backgroundElement: HTMLElement | null = null
   private backgroundTexture: GPUTexture | null = null
-  private backgroundTextureMipLevelCount = 1
   private cleanupPaintHandler: (() => void) | null = null
   private circlePresetStackTextures: GPUTexture[] = []
   private pendingTextureDestroys: GPUTexture[] = []
@@ -122,18 +123,14 @@ export class WebGPURenderer {
     this.bindGroup = this.createRenderBindGroup(this.bgTexture)
     this.pipeline = createPipeline(this.device, this.format, this.bindGroupLayout)
 
-    // Detect HTML-in-Canvas support
-    this.htmlInCanvasSupport = detectHTMLInCanvasSupport()
-    if (this.htmlInCanvasSupport.supported) {
-      enableLayoutSubtree(this.canvas)
-    }
+    this.htmlInCanvasMode = detectHTMLInCanvasMode(this.canvas, this.device.queue)
 
     window.addEventListener('resize', () => this.resizeCanvas())
     this.resizeCanvas()
   }
 
   get isHTMLInCanvasSupported(): boolean {
-    return this.htmlInCanvasSupport.supported
+    return this.htmlInCanvasMode !== null
   }
 
   async setBackground(type: BackgroundType, options?: BackgroundTemplateOptions): Promise<void> {
@@ -191,11 +188,18 @@ export class WebGPURenderer {
       const element = createBackgroundElement(type, templateOptions)
       if (!element) return
 
-      if (this.htmlInCanvasSupport.supported) {
-        // HTML-in-Canvas mode: element stays interactive and visible
-        await this.setupHTMLInCanvas(element, width, height, dpr, type)
+      if (this.htmlInCanvasMode) {
+        try {
+          await this.setupHTMLInCanvas(element, this.htmlInCanvasMode)
+        } catch (error) {
+          if (requestId !== this.backgroundRequestId) return
+          console.warn('HTML-in-Canvas upload failed, falling back to html2canvas:', error)
+          this.cleanupBackground()
+          element.classList.remove('html-in-canvas')
+          element.removeAttribute('drawable')
+          await this.setupFallbackCapture(element, width, height, dpr)
+        }
       } else {
-        // Fallback: use html2canvas to capture static image
         await this.setupFallbackCapture(element, width, height, dpr)
       }
 
@@ -208,140 +212,66 @@ export class WebGPURenderer {
     }
   }
 
-  /**
-   * Set up background using HTML-in-Canvas API (Chrome 147+ with flag)
-   * The element becomes a child of the canvas with layoutsubtree.
-   * It remains laid out and hit-testable (for text selection) but invisible
-   * until we draw it to the texture.
-   */
-  private async setupHTMLInCanvas(
-    bgElement: HTMLElement,
-    width: number,
-    height: number,
-    _dpr: number,
-    _bgType: string
-  ): Promise<void> {
-    this.backgroundElement = bgElement
-
-    // Set up element for HTML-in-Canvas mode
-    bgElement.classList.add('html-in-canvas')
-    bgElement.style.width = `${width}px`
-    bgElement.style.height = `${height}px`
-    bgElement.style.position = 'absolute'
-    bgElement.style.left = '0'
-    bgElement.style.top = '0'
+  private setupHTMLInCanvas(element: HTMLElement, mode: HTMLInCanvasMode): Promise<void> {
+    this.backgroundElement = element
+    element.classList.add('html-in-canvas')
+    element.style.width = `${this.canvas.clientWidth}px`
+    element.style.height = `${this.canvas.clientHeight}px`
     this.syncCssAnimationBackground()
 
-    // IMPORTANT: Element must be a direct child of the canvas for layoutsubtree to work
-    this.canvas.appendChild(bgElement)
-
-    // Handle video elements - wait for video to be ready and start playing
-    const video = bgElement.querySelector('video')
-    if (video) {
-      // Wait for video to be ready
-      if (video.readyState < 3) {
-        await new Promise<void>((resolve, reject) => {
-          const onReady = () => {
-            video.removeEventListener('canplaythrough', onReady)
-            video.removeEventListener('error', onError)
-            resolve()
+    return new Promise<void>((resolve, reject) => {
+      const onPaint = () => {
+        const hadTexture = this.backgroundTexture !== null
+        try {
+          this.updateDrawableTexture(element, mode)
+          resolve()
+        } catch (error) {
+          if (hadTexture) {
+            console.warn('HTML-in-Canvas repaint failed:', error)
+          } else {
+            reject(error)
           }
-          const onError = () => {
-            video.removeEventListener('canplaythrough', onReady)
-            video.removeEventListener('error', onError)
-            reject(new Error('Failed to load video'))
-          }
-          video.addEventListener('canplaythrough', onReady)
-          video.addEventListener('error', onError)
-          video.load()
-        })
-      }
-
-      try {
-        await video.play()
-      } catch (e) {
-        console.warn('Video autoplay failed:', e)
-      }
-
-      // Wait for first frame to be decoded
-      await new Promise<void>((resolve) => {
-        if ('requestVideoFrameCallback' in video) {
-          (video as HTMLVideoElement & { requestVideoFrameCallback: (cb: () => void) => void })
-            .requestVideoFrameCallback(() => resolve())
-        } else {
-          requestAnimationFrame(() => resolve())
         }
-      })
-    }
-
-    // Wait for layout to settle
-    await new Promise(resolve => setTimeout(resolve, 100))
-
-    // Create texture matching the canvas pixel dimensions exactly
-    // This avoids size mismatches between element rendering and texture
-    const textureWidth = this.canvas.width
-    const textureHeight = this.canvas.height
-    this.backgroundTextureMipLevelCount = Math.floor(Math.log2(Math.max(textureWidth, textureHeight))) + 1
-    this.backgroundTexture = this.device.createTexture({
-      size: [textureWidth, textureHeight],
-      format: 'rgba8unorm',
-      mipLevelCount: this.backgroundTextureMipLevelCount,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
-    })
-
-    // Try to use copyElementImageToTexture
-    try {
-      this.updateBackgroundTexture()
-      this.bgTexture = this.backgroundTexture
-
-      // Set up paint handler for live updates
-      this.cleanupPaintHandler = setupPaintHandler(this.canvas, () => {
-        this.updateBackgroundTexture()
-      })
-    } catch (e) {
-      console.warn('copyElementImageToTexture failed, falling back to html2canvas:', e)
-      // Move element back out of canvas for fallback
-      const preview = document.querySelector('.preview')
-      if (preview) {
-        preview.appendChild(bgElement)
       }
-      await this.setupFallbackCapture(bgElement, width, height, _dpr)
-    }
+      this.canvas.addEventListener('paint', onPaint)
+      this.cleanupPaintHandler = () => {
+        this.canvas.removeEventListener('paint', onPaint)
+        resolve()
+      }
+      attachDrawableElement(this.canvas, element, mode)
+    })
   }
 
-  /**
-   * Update background texture using copyElementImageToTexture
-   */
-  private updateBackgroundTexture(): void {
-    if (!this.backgroundElement || !this.backgroundTexture) return
+  private updateDrawableTexture(element: HTMLElement, mode: HTMLInCanvasMode): void {
+    const { width, height } = this.canvas
+    const previous = this.backgroundTexture
+    const resized = previous?.width !== width || previous.height !== height
+    const texture = resized
+      ? this.device.createTexture({
+          size: [width, height],
+          format: 'rgba8unorm',
+          mipLevelCount: Math.floor(Math.log2(Math.max(width, height))) + 1,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+            GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+        })
+      : previous
 
-    const queue = this.device.queue as GPUQueue & {
-      copyElementImageToTexture?: (
-        source: HTMLElement,
-        width: number,
-        height: number,
-        destination: GPUImageCopyTextureTagged
-      ) => void
+    try {
+      uploadDrawableElement(this.device.queue, element, texture, mode)
+      if (resized && mode === 'drawable') alignDrawableElement(this.canvas, element)
+      this.textureLoader.generateMipmapsSync(texture, texture.mipLevelCount)
+    } catch (error) {
+      if (resized) this.deferTextureDestroy(texture)
+      throw error
     }
 
-    if (!queue.copyElementImageToTexture) {
-      throw new Error('copyElementImageToTexture not available')
+    if (resized) {
+      this.backgroundTexture = texture
+      this.bgTexture = texture
+      this.rebuildBindGroup()
+      if (previous) this.deferTextureDestroy(previous)
     }
-
-    // Specify the destination size to match the texture dimensions exactly
-    const textureWidth = this.backgroundTexture.width
-    const textureHeight = this.backgroundTexture.height
-
-    queue.copyElementImageToTexture(
-      this.backgroundElement,
-      textureWidth,
-      textureHeight,
-      { texture: this.backgroundTexture }
-    )
-
-    if (this.backgroundTextureMipLevelCount > 1) {
-      this.textureLoader.generateMipmapsSync(this.backgroundTexture, this.backgroundTextureMipLevelCount)
-    }
+    this.blurPyramidNeedsUpdate = true
   }
 
   /**
@@ -375,6 +305,8 @@ export class WebGPURenderer {
     // Wait for images to load and layout to settle
     await new Promise(resolve => setTimeout(resolve, 300))
 
+    if (this.backgroundElement !== bgElement) return
+
     // Capture HTML content as texture
     const capturedCanvas = await html2canvas(bgElement, {
       backgroundColor: '#f8f8f8',
@@ -384,6 +316,8 @@ export class WebGPURenderer {
       useCORS: true,
       logging: false,
     })
+
+    if (this.backgroundElement !== bgElement) return
 
     // Remove element after capture (it's template-created, not needed anymore)
     bgElement.remove()
@@ -888,16 +822,6 @@ export class WebGPURenderer {
     this.resizeCanvas()
     this.syncCssAnimationBackground()
 
-    // Update texture in HTML-in-Canvas mode for live content
-    if (this.backgroundElement && this.backgroundTexture && this.htmlInCanvasSupport.copyElementImageToTexture) {
-      try {
-        this.updateBackgroundTexture()
-        this.blurPyramidNeedsUpdate = true
-      } catch {
-        // Silently ignore texture update errors in render loop
-      }
-    }
-
     if (this.backgroundVideoElement && this.backgroundTexture) {
       try {
         this.updateVideoTexture()
@@ -1139,31 +1063,14 @@ export class WebGPURenderer {
   }
 
   private resizeCanvas(): void {
+    const { width, height } = this.canvas
     resizeCanvasToDisplaySize(this.canvas)
 
-    // Update article element size to match canvas in HTML-in-Canvas mode
-    if (this.backgroundElement && this.htmlInCanvasSupport.supported) {
-      const width = this.canvas.clientWidth
-      const height = this.canvas.clientHeight
-      this.backgroundElement.style.width = `${width}px`
-      this.backgroundElement.style.height = `${height}px`
-
-      // Recreate texture if canvas size changed
-      if (this.backgroundTexture &&
-          (this.backgroundTexture.width !== this.canvas.width ||
-           this.backgroundTexture.height !== this.canvas.height)) {
-        this.deferTextureDestroy(this.backgroundTexture)
-        this.backgroundTextureMipLevelCount = Math.floor(Math.log2(Math.max(this.canvas.width, this.canvas.height))) + 1
-        this.backgroundTexture = this.device.createTexture({
-          size: [this.canvas.width, this.canvas.height],
-          format: 'rgba8unorm',
-          mipLevelCount: this.backgroundTextureMipLevelCount,
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
-        })
-        this.bgTexture = this.backgroundTexture
-        this.bindGroup = this.createRenderBindGroup(this.bgTexture)
-        this.blurPyramidNeedsUpdate = true
-      }
+    const element = this.backgroundElement
+    if (this.cleanupPaintHandler && element && (this.canvas.width !== width || this.canvas.height !== height)) {
+      element.style.width = `${this.canvas.clientWidth}px`
+      element.style.height = `${this.canvas.clientHeight}px`
+      requestCanvasPaint(this.canvas)
     }
   }
 
