@@ -11,7 +11,7 @@ export function resizeCanvasToDisplaySize(canvas: HTMLCanvasElement): void {
   }
 }
 
-export function getGlassRadius(canvas: HTMLCanvasElement, params: GlassParams): number {
+export function getGlassRadius(canvas: Pick<HTMLCanvasElement, 'width' | 'height'>, params: GlassParams): number {
   return Math.min(canvas.width, canvas.height) * 0.35 * params.circleSize
 }
 

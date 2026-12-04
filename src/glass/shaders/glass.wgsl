@@ -110,6 +110,11 @@ struct Uniforms {
   split_menu_pill_width: f32,
   split_menu_pill_height: f32,
   split_menu_pill_radius: f32,
+  rectangle_underlay_index: f32,
+  rectangle_frost_offset_x: f32,
+  rectangle_frost_width: f32,
+  rectangle_frost_height: f32,
+  rectangle_frost_opacity: f32,
 }
 
 // Per-instance data for circle preset mode (64 floats = 256 bytes per instance)
@@ -1177,7 +1182,41 @@ fn get_active_circle(pixel: vec2f, main_center: vec2f, main_radius: f32) -> Circ
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
+  return render_glass(input.position.xy);
+}
+
+@fragment
+fn fs_rectangle_underlay(input: VertexOutput) -> @location(0) vec4f {
   let pixel = input.position.xy;
+  let color = render_glass(pixel);
+  let bar = circle_instances[i32(uniforms.rectangle_underlay_index)];
+  let uv = (pixel - get_instance_center(bar)) / vec2f(bar.rect_width, bar.rect_height) + vec2f(0.5);
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) {
+    return color;
+  }
+  let marks = textureSampleLevel(icon_left_texture, icon_sampler, uv, 0.0);
+  var surface = color.rgb;
+  if (uniforms.rectangle_frost_opacity > 0.0) {
+    let center = get_instance_center(bar) + vec2f(uniforms.rectangle_frost_offset_x, 0.0);
+    let half_size = vec2f(uniforms.rectangle_frost_width, uniforms.rectangle_frost_height) * 0.5;
+    let edge = rounded_rect_sdf(pixel - center, half_size, min(half_size.x, half_size.y));
+    let frost = (1.0 - smoothstep(-0.75, 0.75, edge)) * uniforms.rectangle_frost_opacity;
+    if (frost > 0.0) {
+      let blurred = sample_image_background(pixel, 1.75);
+      let rim = smoothstep(-2.0, 0.0, edge) * 0.07;
+      let frosted = mix(mix(surface, blurred, 0.62), vec3f(1.0, 0.972, 1.0), 0.18 + rim);
+      surface = mix(surface, frosted, frost);
+    }
+  }
+  return vec4f(mix(surface, marks.rgb, marks.a), color.a);
+}
+
+@fragment
+fn fs_local(input: VertexOutput) -> @location(0) vec4f {
+  return render_glass(input.uv * vec2f(uniforms.canvas_width, uniforms.canvas_height));
+}
+
+fn render_glass(pixel: vec2f) -> vec4f {
   let main_center = vec2f(uniforms.glass_center_x, uniforms.glass_center_y);
   let main_radius = uniforms.glass_radius;
 

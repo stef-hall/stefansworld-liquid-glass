@@ -66,17 +66,31 @@ export function resetDeformationSprings(springs: GlassSprings): void {
   setSpring(springs.deformationY, 1)
 }
 
+export function getLiquidDeformation(
+  liquid: number, velocityX: number, velocityY: number, dragSquash = 1, amount = 1
+): { x: number; y: number } {
+  const stretchX = Math.min(Math.abs(velocityX) * 0.00016 * dragSquash * amount, 0.24 * dragSquash)
+  const stretchY = Math.min(Math.abs(velocityY) * 0.00016 * dragSquash * amount, 0.24 * dragSquash)
+  return {
+    x: 1 + liquid * 0.12 * amount + stretchX - stretchY * 0.45,
+    y: 1 - liquid * 0.08 * amount + stretchY - stretchX * 0.45,
+  }
+}
+
 export function stepGlassSprings(springs: GlassSprings, dt: number, speed: number): void {
   for (const key in springs) {
-    const spring = springs[key as keyof GlassSprings]
-    let remaining = dt
-    while (remaining > 0) {
-      const step = Math.min(remaining, 1 / 120)
-      const acceleration = (spring.target - spring.value) * spring.stiffness * speed * speed -
-        spring.velocity * spring.damping * speed
-      spring.velocity += acceleration * step
-      spring.value += spring.velocity * step
-      remaining -= step
-    }
+    stepSpring(springs[key as keyof GlassSprings], dt, speed)
+  }
+}
+
+export function stepSpring(spring: Spring, dt: number, speed = 1): void {
+  let remaining = dt
+  while (remaining > 0) {
+    const step = Math.min(remaining, 1 / 120)
+    const acceleration = (spring.target - spring.value) * spring.stiffness * speed * speed -
+      spring.velocity * spring.damping * speed
+    spring.velocity += acceleration * step
+    spring.value += spring.velocity * step
+    remaining -= step
   }
 }

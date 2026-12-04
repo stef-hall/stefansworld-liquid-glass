@@ -3,7 +3,8 @@ import shaderCode from '../glass/shaders/glass.wgsl?raw'
 export function createPipeline(
   device: GPUDevice,
   format: GPUTextureFormat,
-  bindGroupLayout: GPUBindGroupLayout
+  bindGroupLayout: GPUBindGroupLayout,
+  options?: { fragmentEntryPoint?: string; blend?: GPUBlendState }
 ): GPURenderPipeline {
   const shaderModule = device.createShaderModule({ code: shaderCode })
 
@@ -19,8 +20,8 @@ export function createPipeline(
     },
     fragment: {
       module: shaderModule,
-      entryPoint: 'fs_main',
-      targets: [{ format }],
+      entryPoint: options?.fragmentEntryPoint ?? 'fs_main',
+      targets: [{ format, blend: options?.blend }],
     },
     primitive: {
       topology: 'triangle-strip',

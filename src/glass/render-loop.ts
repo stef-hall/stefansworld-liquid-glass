@@ -1,6 +1,6 @@
 import type { WebGPURenderer } from '../webgpu/renderer'
 import type { GlassSprings } from './springs'
-import { stepGlassSprings } from './springs'
+import { getLiquidDeformation, stepGlassSprings } from './springs'
 import type { UserParams } from './types'
 
 export interface InteractionRenderState {
@@ -90,10 +90,12 @@ export class GlassRenderLoop {
       this.springs.liquid.target = 0
     }
 
-    const velocityX = Math.min(Math.abs(this.interactionState.currentVelocity.x) * 0.00016 * this.userParams.liquidDragSquash * liquidAmount, 0.24 * this.userParams.liquidDragSquash)
-    const velocityY = Math.min(Math.abs(this.interactionState.currentVelocity.y) * 0.00016 * this.userParams.liquidDragSquash * liquidAmount, 0.24 * this.userParams.liquidDragSquash)
-    this.springs.deformationX.target = 1.0 + this.springs.liquid.value * 0.12 * liquidAmount + velocityX - velocityY * 0.45
-    this.springs.deformationY.target = 1.0 - this.springs.liquid.value * 0.08 * liquidAmount + velocityY - velocityX * 0.45
+    const deformation = getLiquidDeformation(
+      this.springs.liquid.value, this.interactionState.currentVelocity.x, this.interactionState.currentVelocity.y,
+      this.userParams.liquidDragSquash, liquidAmount,
+    )
+    this.springs.deformationX.target = deformation.x
+    this.springs.deformationY.target = deformation.y
   }
 
   private applySpringValues(): void {

@@ -1,7 +1,14 @@
 import { getGlassRadius, getRectSize } from './geometry'
 import type { GlassParams } from './types'
 
-export const GLASS_UNIFORM_BUFFER_SIZE = 432
+export const GLASS_UNIFORM_BUFFER_SIZE = 448
+
+export interface RectangleFrost {
+  offsetX: number
+  width: number
+  height: number
+  opacity: number
+}
 
 interface BaseShadowParams {
   opacity: number
@@ -11,13 +18,15 @@ interface BaseShadowParams {
 }
 
 interface GlassUniformInput {
-  canvas: HTMLCanvasElement
+  canvas: Pick<HTMLCanvasElement, 'width' | 'height'>
   params: GlassParams
   baseShadow: BaseShadowParams
   startTime: number
   glassCenterX: number
   glassCenterY: number
   gridOffset: number
+  rectangleUnderlayIndex?: number
+  rectangleFrost?: RectangleFrost
 }
 
 export function createGlassUniformData(input: GlassUniformInput): Float32Array {
@@ -141,5 +150,10 @@ export function createGlassUniformData(input: GlassUniformInput): Float32Array {
     0,
     0,
     0,
+    input.rectangleUnderlayIndex ?? 0,
+    (input.rectangleFrost?.offsetX ?? 0) * dpr,
+    (input.rectangleFrost?.width ?? 0) * dpr,
+    (input.rectangleFrost?.height ?? 0) * dpr,
+    input.rectangleFrost?.opacity ?? 0,
   ])
 }

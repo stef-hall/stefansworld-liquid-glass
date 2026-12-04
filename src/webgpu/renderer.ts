@@ -24,14 +24,24 @@ import {
 } from './shader'
 import { BackgroundTextureLoader } from './texture-loader'
 import { BlurPyramid } from './gaussian-blur'
+import { GLASS_INSTANCES_BUFFER_SIZE } from './glass-instance'
+import type { RectangleInstanceConfig } from './rectangle-instance'
 import type { BackgroundType, GlassParams } from './types'
 import { createGlassUniformData, GLASS_UNIFORM_BUFFER_SIZE } from './uniforms'
+import type { RectangleFrost } from './uniforms'
 
 export type { BackgroundType, GlassParams } from './types'
 export { GlassInstance } from './glass-instance'
 export { CircleInstance, type CircleInstanceConfig } from './circle-instance'
 export { RectangleInstance, type RectangleInstanceConfig } from './rectangle-instance'
 export { GlassInstanceManager, type ShapeType } from './glass-instance-manager'
+
+interface RectangleOverlay {
+  shape: RectangleInstance
+  opacity: number
+  frost?: RectangleFrost
+  setUnderlay(source: HTMLCanvasElement): void
+}
 
 export class WebGPURenderer {
   private device!: GPUDevice
@@ -61,6 +71,20 @@ export class WebGPURenderer {
   private backgroundTexture: GPUTexture | null = null
   private cleanupPaintHandler: (() => void) | null = null
   private circlePresetStackTextures: GPUTexture[] = []
+  private rectangleOverlay?: {
+    layer: RectangleOverlay
+    base: RectangleInstance
+    pipeline: GPURenderPipeline
+    uniform: GPUBuffer
+    instances: GPUBuffer
+    sample?: { texture: GPUTexture; bindGroup: GPUBindGroup }
+    underlay?: {
+      texture: GPUTexture
+      pipeline: GPURenderPipeline
+      background: GPUTexture
+      bindGroup: GPUBindGroup
+    }
+  }
   private pendingTextureDestroys: GPUTexture[] = []
   private textureDestroyFlushScheduled = false
   private backgroundVideoElement: HTMLVideoElement | null = null
@@ -131,6 +155,18 @@ export class WebGPURenderer {
 
   get isHTMLInCanvasSupported(): boolean {
     return this.htmlInCanvasMode !== null
+  }
+
+  async setImageBackground(url: string): Promise<void> {
+    const requestId = ++this.backgroundRequestId
+    const texture = await this.textureLoader.load(url)
+    if (requestId !== this.backgroundRequestId) return
+    this.cleanupBackground()
+    this.bgTexture = texture
+    this.glassParams.useImageBg = true
+    this.glassParams.articleMode = false
+    this.blurPyramidNeedsUpdate = true
+    this.rebuildBindGroup()
   }
 
   async setBackground(type: BackgroundType, options?: BackgroundTemplateOptions): Promise<void> {
@@ -550,6 +586,60 @@ export class WebGPURenderer {
     return instance
   }
 
+  createRectangleOverlay(base: RectangleInstance, config: Partial<RectangleInstanceConfig> = {}): RectangleOverlay {
+    if (this.rectangleOverlay) return this.rectangleOverlay.layer
+
+    this.context.configure({
+      device: this.device, format: this.format, alphaMode: 'premultiplied',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    })
+    const shape = new RectangleInstance(this.device, this.textureLoader, this.iconTexture, config, () => {})
+    const layer: RectangleOverlay = { shape, opacity: 0, setUnderlay: source => this.setRectangleUnderlay(source) }
+    this.rectangleOverlay = {
+      layer,
+      base,
+      pipeline: createPipeline(this.device, this.format, this.bindGroupLayout, {
+        fragmentEntryPoint: 'fs_local',
+        blend: {
+          color: { srcFactor: 'constant', dstFactor: 'one-minus-constant' },
+          alpha: { srcFactor: 'one', dstFactor: 'zero' },
+        },
+      }),
+      uniform: this.device.createBuffer({
+        size: GLASS_UNIFORM_BUFFER_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      }),
+      instances: this.device.createBuffer({
+        size: GLASS_INSTANCES_BUFFER_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      }),
+    }
+    return layer
+  }
+
+  private setRectangleUnderlay(source: HTMLCanvasElement): void {
+    const overlay = this.rectangleOverlay
+    if (!overlay) return
+    const { width, height } = source
+    let underlay = overlay.underlay
+    if (!underlay || underlay.texture.width !== width || underlay.texture.height !== height) {
+      if (underlay) this.deferTextureDestroy(underlay.texture)
+      const texture = this.device.createTexture({
+        size: [width, height], format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      })
+      underlay = overlay.underlay = {
+        texture,
+        pipeline: underlay?.pipeline ?? createPipeline(this.device, this.format, this.bindGroupLayout, {
+          fragmentEntryPoint: 'fs_rectangle_underlay',
+        }),
+        background: this.bgTexture,
+        bindGroup: this.createRenderBindGroup(this.bgTexture, this.iconTexture, texture),
+      }
+    }
+    this.device.queue.copyExternalImageToTexture(
+      { source }, { texture: underlay.texture }, [width, height]
+    )
+  }
+
   getCirclePresetActiveIndex(): number {
     return this._glassInstanceManager.activeIndex
   }
@@ -868,6 +958,15 @@ export class WebGPURenderer {
       return
     }
 
+    const overlay = this.rectangleOverlay
+    const underlayIndex = overlay && this.glassParams.circlePresetMode
+      ? this._glassInstanceManager.instances.indexOf(overlay.base) : -1
+    const underlay = overlay && underlayIndex >= 0 ? overlay.underlay : undefined
+    if (underlay && underlay.background !== this.bgTexture) {
+      underlay.background = this.bgTexture
+      underlay.bindGroup = this.createRenderBindGroup(this.bgTexture, this.iconTexture, underlay.texture)
+    }
+
     this.device.queue.writeBuffer(this.uniformBuffer, 0, createGlassUniformData({
       canvas: this.canvas,
       params: this.glassParams,
@@ -875,17 +974,20 @@ export class WebGPURenderer {
       startTime: this.startTime,
       glassCenterX: this.glassCenterX,
       glassCenterY: this.glassCenterY,
-            gridOffset: this.gridOffset,
+      gridOffset: this.gridOffset,
+      rectangleUnderlayIndex: underlayIndex,
+      rectangleFrost: overlay?.layer.frost,
     }))
 
     const commandEncoder = this.device.createCommandEncoder()
     const clearColor = this.glassParams.articleMode
       ? { r: 0, g: 0, b: 0, a: 0 }
       : { r: 0.1, g: 0.1, b: 0.12, a: 1 }
+    const output = this.context.getCurrentTexture()
     const renderPass = commandEncoder.beginRenderPass({
       colorAttachments: [
         {
-          view: this.context.getCurrentTexture().createView(),
+          view: output.createView(),
           clearValue: clearColor,
           loadOp: 'clear',
           storeOp: 'store',
@@ -893,11 +995,81 @@ export class WebGPURenderer {
       ],
     })
 
-    renderPass.setPipeline(this.pipeline)
-    renderPass.setBindGroup(0, this.bindGroup)
+    renderPass.setPipeline(underlay?.pipeline ?? this.pipeline)
+    renderPass.setBindGroup(0, underlay?.bindGroup ?? this.bindGroup)
     renderPass.draw(4)
     renderPass.end()
+    this.drawRectangleOverlay(commandEncoder, output)
     this.device.queue.submit([commandEncoder.finish()])
+  }
+
+  private drawRectangleOverlay(encoder: GPUCommandEncoder, output: GPUTexture): void {
+    const overlay = this.rectangleOverlay
+    if (!overlay || overlay.layer.opacity <= 0) return
+
+    const { base, layer: { shape, opacity } } = overlay
+    const dpr = window.devicePixelRatio || 1
+    const padding = Math.ceil(32 * dpr)
+    const baseX = base.centerX * output.width
+    const baseY = base.centerY * output.height
+    const baseSize = base.getHalfDimensions(output.width, output.height, dpr)
+    const x = Math.max(0, Math.floor(baseX - baseSize.width) - padding)
+    const y = Math.max(0, Math.floor(baseY - baseSize.height) - padding)
+    const right = Math.min(output.width, Math.ceil(baseX + baseSize.width) + padding)
+    const bottom = Math.min(output.height, Math.ceil(baseY + baseSize.height) + padding)
+    const width = right - x
+    const height = bottom - y
+    if (width <= 0 || height <= 0) return
+
+    const pillX = shape.centerX * output.width
+    const pillY = shape.centerY * output.height
+    const pillSize = shape.getHalfDimensions(output.width, output.height, dpr)
+    const shadow = Math.max(1, shape.shadowBlur)
+    const left = Math.max(x, Math.floor(pillX - pillSize.width - shadow + Math.min(0, shape.shadowOffsetX)))
+    const top = Math.max(y, Math.floor(pillY - pillSize.height - shadow + Math.min(0, shape.shadowOffsetY)))
+    const endX = Math.min(right, Math.ceil(pillX + pillSize.width + shadow + Math.max(0, shape.shadowOffsetX)))
+    const endY = Math.min(bottom, Math.ceil(pillY + pillSize.height + shadow + Math.max(0, shape.shadowOffsetY)))
+    if (endX <= left || endY <= top) return
+
+    let sample = overlay.sample
+    if (!sample || sample.texture.width !== width || sample.texture.height !== height) {
+      if (sample) this.deferTextureDestroy(sample.texture)
+      const texture = this.device.createTexture({
+        size: [width, height], format: this.format,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      })
+      const bindGroup = createBindGroup(
+        this.device, this.bindGroupLayout, overlay.uniform, texture, this.bgSampler,
+        shape.iconTexture, this.iconSampler, this.iconTexture, this.iconTexture, overlay.instances,
+      )
+      sample = overlay.sample = { texture, bindGroup }
+    }
+
+    // Refract a small cutout of the finished frame with the normal rectangle shader.
+    const instance = shape.toBufferData(output.width, output.height, dpr)
+    instance[0] -= x
+    instance[1] -= y
+    this.device.queue.writeBuffer(overlay.instances, 0, instance)
+    this.device.queue.writeBuffer(overlay.uniform, 0, createGlassUniformData({
+      canvas: { width, height },
+      params: {
+        ...this.glassParams, useImageBg: true, circlePresetMode: true, circlePresetCount: 1,
+        circlePresetStrategy: 0, circlePresetActiveIndex: -1,
+      },
+      baseShadow: { opacity: 0, blur: 0, offsetX: 0, offsetY: 0 },
+      startTime: this.startTime, gridOffset: 0, glassCenterX: 0.5, glassCenterY: 0.5,
+    }))
+    encoder.copyTextureToTexture({ texture: output, origin: [x, y] }, { texture: sample.texture }, [width, height])
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: output.createView(), loadOp: 'load', storeOp: 'store' }],
+    })
+    pass.setPipeline(overlay.pipeline)
+    pass.setBindGroup(0, sample.bindGroup)
+    pass.setViewport(x, y, width, height, 0, 1)
+    pass.setScissorRect(left, top, endX - left, endY - top)
+    pass.setBlendConstant({ r: opacity, g: opacity, b: opacity, a: opacity })
+    pass.draw(4)
+    pass.end()
   }
 
   private renderCirclePresetStack(baseShadow: { opacity: number; blur: number; offsetX: number; offsetY: number }): void {
@@ -1031,7 +1203,7 @@ export class WebGPURenderer {
     this.glassParams.liquidEnabled = originalLiquidEnabled
   }
 
-  private createRenderBindGroup(texture: GPUTexture, iconTexture: GPUTexture = this.iconTexture): GPUBindGroup {
+  private createRenderBindGroup(texture: GPUTexture, iconTexture = this.iconTexture, leftTexture?: GPUTexture): GPUBindGroup {
     return createBindGroup(
       this.device,
       this.bindGroupLayout,
@@ -1040,7 +1212,7 @@ export class WebGPURenderer {
       this.bgSampler,
       iconTexture,
       this.iconSampler,
-      this.createEmptyTexture(),
+      leftTexture ?? this.createEmptyTexture(),
       this.createEmptyTexture(),
       this._glassInstanceManager.storageBuffer,
       this.blurPyramid?.createView() ?? null
