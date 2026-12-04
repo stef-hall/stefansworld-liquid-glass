@@ -10,6 +10,8 @@ const backdrop = document.querySelector<HTMLImageElement>('.scene-image')!
 const buttons = Array.from(nav.querySelectorAll('button'))
 const frost = nav.querySelector<HTMLElement>('.frost')!
 const preview = document.querySelector<HTMLInputElement>('#preview-pill')!
+const renderMode = document.querySelector<HTMLOutputElement>('#render-mode')!
+const requestedRenderer = new URLSearchParams(location.search).get('renderer')
 const tuning = mountPillTuning(
   document.querySelector<HTMLElement>('#pill-controls')!,
   document.querySelector<HTMLButtonElement>('#reset-pill')!,
@@ -231,7 +233,15 @@ draw()
 async function startGlass() {
   const renderer = new WebGPURenderer(canvas)
   await renderer.init()
-  await renderer.setImageBackground(backdrop.src)
+  let deviceAvailable = true
+  void renderer.deviceLost.then(() => {
+    deviceAvailable = false
+    showCssFrost()
+  })
+
+  const wallpaperUrl = backdrop.currentSrc || backdrop.src
+  await renderer.setImageBackground(wallpaperUrl)
+  if (!deviceAvailable) return
   renderer.glassParams.circlePresetMode = true
   renderer.glassParams.liquidEnabled = false
   renderer.setCirclePresetStrategy(1)
@@ -241,8 +251,10 @@ async function startGlass() {
   const labels = document.createElement('canvas')
   const labelContext = labels.getContext('2d')
   let labelKey = ''
+  let switchingBackground = false
 
   drawGlass = (center, amount, width, height) => {
+    if (switchingBackground) return
     const viewport = canvas.getBoundingClientRect()
     const rect = nav.getBoundingClientRect()
     const dpr = window.devicePixelRatio || 1
@@ -303,9 +315,54 @@ async function startGlass() {
 
   draw()
   nav.dataset.glass = 'native'
+  renderMode.value = 'WebGPU · image texture'
+
+  if (requestedRenderer === 'webgpu' || !renderer.isHTMLInCanvasSupported) return
+
+  const scene = document.createElement('div')
+  scene.className = 'scene-capture'
+  const image = backdrop.cloneNode() as HTMLImageElement
+  image.src = wallpaperUrl
+  try {
+    await image.decode()
+  } catch {
+    return
+  }
+  if (!deviceAvailable) return
+  scene.append(image)
+
+  let restoringImage = false
+  async function restoreWallpaper() {
+    if (!deviceAvailable || restoringImage) return
+    restoringImage = true
+    switchingBackground = true
+    await renderer.setImageBackground(wallpaperUrl)
+    if (!deviceAvailable) return
+    switchingBackground = false
+    renderMode.value = 'WebGPU · image texture'
+    draw()
+  }
+
+  switchingBackground = true
+  const usingCanvasContent = await renderer.setDrawableBackground(scene, {
+    redraw: update,
+    onFailure: () => { void restoreWallpaper().catch(showCssFrost) },
+    verifyVisiblePixels: true,
+  })
+  if (!deviceAvailable) return
+  if (usingCanvasContent) {
+    switchingBackground = false
+    renderMode.value = 'WebGPU + HTML-in-Canvas'
+    draw()
+  } else {
+    await restoreWallpaper()
+  }
 }
 
-void startGlass().catch(() => {
+function showCssFrost() {
   drawGlass = undefined
   delete nav.dataset.glass
-})
+  renderMode.value = 'CSS frosted glass'
+}
+
+if (requestedRenderer !== 'css') void startGlass().catch(showCssFrost)

@@ -157,6 +157,10 @@ export class WebGPURenderer {
     return this.htmlInCanvasMode !== null
   }
 
+  get deviceLost(): Promise<GPUDeviceLostInfo> {
+    return this.device.lost
+  }
+
   async setImageBackground(url: string): Promise<void> {
     const requestId = ++this.backgroundRequestId
     const texture = await this.textureLoader.load(url)
@@ -167,6 +171,70 @@ export class WebGPURenderer {
     this.glassParams.articleMode = false
     this.blurPyramidNeedsUpdate = true
     this.rebuildBindGroup()
+  }
+
+  async setDrawableBackground(
+    element: HTMLElement,
+    options: { redraw: () => void; onFailure: (error: unknown) => void; verifyVisiblePixels?: boolean },
+  ): Promise<boolean> {
+    const mode = this.htmlInCanvasMode
+    if (!mode) return false
+
+    const requestId = ++this.backgroundRequestId
+    this.cleanupBackground()
+    let active = false
+    let timer: number | undefined
+    try {
+      const capture = this.setupHTMLInCanvas(
+        element, mode,
+        () => { if (active) options.redraw() },
+        error => { if (active) options.onFailure(error) },
+      ).then(async () => {
+        if (requestId !== this.backgroundRequestId) return
+        const texture = this.backgroundTexture
+        if (!texture || (options.verifyVisiblePixels && !(await this.hasVisibleBackgroundPixels(texture)))) {
+          throw new Error('HTML-in-Canvas produced a blank background')
+        }
+      })
+      await Promise.race([
+        capture,
+        new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error('HTML-in-Canvas did not produce a paint')), 1500)
+        }),
+      ])
+      if (requestId !== this.backgroundRequestId) return false
+      this.glassParams.useImageBg = true
+      this.glassParams.articleMode = false
+      active = true
+      return true
+    } catch {
+      if (requestId === this.backgroundRequestId) this.cleanupBackground()
+      return false
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
+
+  private async hasVisibleBackgroundPixels(texture: GPUTexture): Promise<boolean> {
+    // Check three pixels once when switching a known-visible backdrop to native capture.
+    const fractions = [0.25, 0.5, 0.75]
+    const buffer = this.device.createBuffer({ size: 4 * fractions.length, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+    try {
+      const encoder = this.device.createCommandEncoder()
+      fractions.forEach((fraction, index) => {
+        const origin = [Math.floor(texture.width * fraction), Math.floor(texture.height * fraction)]
+        encoder.copyTextureToBuffer({ texture, origin }, { buffer, offset: index * 4 }, [1, 1])
+      })
+      this.device.queue.submit([encoder.finish()])
+      await buffer.mapAsync(GPUMapMode.READ)
+      const pixels = new Uint8Array(buffer.getMappedRange())
+      return fractions.some((_, index) => {
+        const offset = 4 * index
+        return pixels[offset + 3] !== 0 && (pixels[offset] + pixels[offset + 1] + pixels[offset + 2] !== 0)
+      })
+    } finally {
+      buffer.destroy()
+    }
   }
 
   async setBackground(type: BackgroundType, options?: BackgroundTemplateOptions): Promise<void> {
@@ -248,7 +316,9 @@ export class WebGPURenderer {
     }
   }
 
-  private setupHTMLInCanvas(element: HTMLElement, mode: HTMLInCanvasMode): Promise<void> {
+  private setupHTMLInCanvas(
+    element: HTMLElement, mode: HTMLInCanvasMode, onUpdate?: () => void, onUpdateError?: (error: unknown) => void,
+  ): Promise<void> {
     this.backgroundElement = element
     element.classList.add('html-in-canvas')
     element.style.width = `${this.canvas.clientWidth}px`
@@ -261,9 +331,11 @@ export class WebGPURenderer {
         try {
           this.updateDrawableTexture(element, mode)
           resolve()
+          onUpdate?.()
         } catch (error) {
           if (hadTexture) {
-            console.warn('HTML-in-Canvas repaint failed:', error)
+            if (onUpdateError) onUpdateError(error)
+            else console.warn('HTML-in-Canvas repaint failed:', error)
           } else {
             reject(error)
           }
